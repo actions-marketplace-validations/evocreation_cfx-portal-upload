@@ -68,10 +68,11 @@ interface UploadedVersion {
  * @returns {Promise<void>} Resolves when the action is complete.
  */
 export async function run(): Promise<void> {
-  await preparePuppeteer()
+  const executablePath = await preparePuppeteer()
 
   const browser = await puppeteer.launch({
     headless: true,
+    executablePath,
     args: ['--no-sandbox', '--disable-setuid-sandbox']
   })
 

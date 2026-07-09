@@ -296174,9 +296174,10 @@ const ASSET_READY_TIMEOUT_MS = 30 * 60 * 1000;
  * @returns {Promise<void>} Resolves when the action is complete.
  */
 async function run() {
-    await (0, utils_1.preparePuppeteer)();
+    const executablePath = await (0, utils_1.preparePuppeteer)();
     const browser = await puppeteer_1.default.launch({
         headless: true,
+        executablePath,
         args: ['--no-sandbox', '--disable-setuid-sandbox']
     });
     const page = await browser.newPage();
