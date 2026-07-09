@@ -1,52 +1,84 @@
 import * as core from '@actions/core'
-import puppeteer from 'puppeteer'
-import type { Browser, Page } from 'puppeteer'
+import puppeteer, { Browser, Page } from 'puppeteer'
 import FormData from 'form-data'
 import axios from 'axios'
-
-import { createReadStream, statSync } from 'fs'
-import { basename } from 'path'
-import { ReUploadResponse, SSOResponseBody } from './types.js'
+import { createReadStream, statSync, createWriteStream } from 'fs'
+import { basename, extname } from 'path'
+import { ReUploadResponse, SSOResponseBody } from './types'
 import {
   deleteIfExists,
   resolveAssetId,
+  getBrowserHeaders,
   getEnv,
   getUrl,
   preparePuppeteer,
   zipAsset,
-  isBetaAsset,
-  getFxManifestVersion,
-  getChangelog,
-  getAssetVersions,
-  deleteAssetVersion
-} from './utils.js'
+  syncUploadVersion,
+  resolveChangelog,
+  getShortSha
+} from './utils'
+import { Readable } from 'stream'
+
+interface AssetVersion {
+  id: number
+  state: string
+  packs: VersionPack[]
+}
+
+interface VersionPack {
+  id: number
+  game: string
+}
+
+interface Asset {
+  id: string
+  name: string
+  state: string
+  chunk_status: boolean[]
+  updated_at: Date
+  is_disabled: boolean
+  disabled: string | undefined
+  versions: AssetVersion[]
+}
+
+interface AssetResponse {
+  items: Asset[]
+}
+
+const ASSET_READY_TIMEOUT_MS = 30 * 60 * 1000
+
+interface UploadedVersion {
+  assetId: string
+  versionId: string
+  cookies: string
+}
 
 /**
  * The main function for the action.
  * @returns {Promise<void>} Resolves when the action is complete.
  */
 export async function run(): Promise<void> {
-  let browser: Browser | undefined
+  await preparePuppeteer()
+
+  const browser = await puppeteer.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox']
+  })
+
+  const page = await browser.newPage()
+  let versionToCleanup: UploadedVersion | null = null
 
   try {
-    const executablePath = await preparePuppeteer()
-
-    browser = await puppeteer.launch({
-      headless: true,
-      executablePath,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
-    })
-
-    const page = await browser.newPage()
-
     let assetId = core.getInput('assetId')
     let assetName = core.getInput('assetName')
 
-    let zipPath = core.getInput('zipPath')
+    let uploadPath =
+      core.getInput('uploadPath') || core.getInput('zipPath') || ''
     const makeZip = core.getInput('makeZip').toLowerCase() === 'true'
     const skipUpload = core.getInput('skipUpload').toLowerCase() === 'true'
-    const deleteOlderVersions =
-      core.getInput('deleteOlderVersions').toLowerCase() === 'true'
+    const shouldDownload = core.getInput('download').toLowerCase() === 'true'
+    const downloadPath =
+      core.getInput('downloadPath') || `asset-${assetId || 'download'}.zip`
 
     const chunkSize = parseInt(core.getInput('chunkSize'))
     const maxRetries = parseInt(core.getInput('maxRetries'))
@@ -59,115 +91,98 @@ export async function run(): Promise<void> {
       throw new Error('Invalid max retries. Must be a number.')
     }
 
-    if (skipUpload) {
-      await loginToPortal(browser, page, maxRetries)
-      core.info('Skipping upload...')
-      return
-    }
-
-    const betaInput = core.getInput('beta').toLowerCase()
-    let beta = false
-
-    if (betaInput === 'true') {
-      beta = true
-    } else if (betaInput === 'false') {
-      beta = false
-    } else {
-      beta = await isBetaAsset(zipPath)
-    }
-
-    const changelog = await getChangelog(zipPath)
-
     // No asset id or name provided, using the repository name
-    if (!assetId && !assetName) {
+    // If skipUpload is true, we don't need to update the asset name
+    if (!assetId && !assetName && !skipUpload) {
       core.debug('No asset id or name provided, using repository name...')
       assetName = basename(getEnv('GITHUB_WORKSPACE'))
     }
 
-    const version = await getFxManifestVersion(zipPath)
+    const redirectUrl = await getRedirectUrl(page, maxRetries)
+    await setForumCookie(browser, page)
 
-    await loginToPortal(browser, page, maxRetries)
+    await page.goto(redirectUrl, {
+      waitUntil: 'networkidle0'
+    })
 
-    core.info('Redirected to CFX Portal. Uploading file ...')
-    const cookies = await getCookies(browser)
+    if (page.url().includes('portal.cfx.re')) {
+      if (skipUpload) {
+        core.info('Redirected to CFX Portal. Skipping upload ...')
+        return
+      }
 
-    if (assetName) {
-      assetId = await resolveAssetId(assetName, cookies)
-    }
+      core.info('Redirected to CFX Portal. Uploading file ...')
+      const cookies = await getCookies(browser)
 
-    zipPath = await getZipPath(assetName, zipPath, makeZip)
-    const uploadedVersionId = await uploadZip(
-      zipPath,
-      assetId,
-      chunkSize,
-      cookies,
-      beta,
-      version,
-      changelog
-    )
+      if (assetName) {
+        assetId = await resolveAssetId(assetName, cookies)
+      }
 
-    if (deleteOlderVersions) {
-      core.info('Deleting older versions ...')
-      const versions = await getAssetVersions(assetId, cookies)
-      for (const v of versions) {
-        if (v.id !== uploadedVersionId) {
-          await deleteAssetVersion(assetId, v.id, cookies)
+      uploadPath = await getUploadPath(assetName, uploadPath, makeZip)
+
+      const versionManifestPath = core.getInput('versionManifestPath')
+      const zipManifestPath = core.getInput('zipManifestPath') || 'fxmanifest.lua'
+      const explicitVersion = core.getInput('version')
+      const changelog = resolveChangelog(core.getInput('changelog'))
+      const releaseCandidate =
+        core.getInput('releaseCandidate').toLowerCase() === 'true'
+
+      let uploadVersion = explicitVersion
+      if (versionManifestPath) {
+        uploadVersion = syncUploadVersion(
+          uploadPath,
+          versionManifestPath,
+          zipManifestPath
+        )
+      } else if (!uploadVersion) {
+        uploadVersion = getShortSha()
+      }
+
+      const versionId = await uploadFile(
+        uploadPath,
+        assetId,
+        chunkSize,
+        cookies,
+        uploadVersion,
+        changelog,
+        releaseCandidate
+      )
+
+      if (shouldDownload) {
+        versionToCleanup = { assetId, versionId, cookies }
+        try {
+          await waitForAssetReady(
+            assetId,
+            cookies,
+            ASSET_READY_TIMEOUT_MS,
+            5000,
+            assetName
+          )
+          await downloadAsset(assetId, cookies, downloadPath)
+          await deleteVersion(assetId, versionId, cookies)
+          versionToCleanup = null
+        } catch (error) {
+          await cleanupUploadedVersion(versionToCleanup)
+          versionToCleanup = null
+          throw error
         }
       }
+    } else {
+      throw new Error(
+        'Redirect failed. Make sure the provided Cookie is valid.'
+      )
     }
   } catch (error) {
-    if (axios.isAxiosError(error)) {
-      type ErrorData = {
-        message?: string
-        errors?: string
-      }
-
-      const status = error.response?.status
-      const data = error.response?.data as ErrorData | undefined
-      const message = error.message
-
-      core.error(`API Request failed [${status}]: ${message}`)
-      if (data) {
-        core.error(`Response body: ${JSON.stringify(data, null, 2)}`)
-      }
-
-      core.setFailed(
-        data?.message || data?.errors || message || 'Unknown error'
-      )
-    } else if (error instanceof Error) {
+    if (versionToCleanup) {
+      await cleanupUploadedVersion(versionToCleanup)
+      versionToCleanup = null
+    }
+    if (error instanceof Error) {
       core.setFailed(error.message)
     }
   } finally {
-    await browser?.close()
+    await browser.close()
   }
-}
-
-/**
- * Logs in to the CFX Portal and waits for the page to load.
- * If the login fails, it will retry up to `maxRetries` times.
- * @param browser
- * @param page
- * @param maxRetries
- * @throws If the login fails after `maxRetries` attempts.
- */
-async function loginToPortal(
-  browser: Browser,
-  page: Page,
-  maxRetries: number
-): Promise<void> {
-  const redirectUrl = await getRedirectUrl(page, maxRetries)
-  await setForumCookie(browser, page)
-
-  await page.goto(redirectUrl, {
-    waitUntil: 'networkidle0'
-  })
-
-  if (page.url().includes('portal.cfx.re')) {
-    core.info('Redirected to CFX Portal.')
-    return
-  }
-
-  throw new Error('Redirect failed. Make sure the provided Cookie is valid.')
 }
 
 /**
@@ -238,8 +253,10 @@ async function setForumCookie(browser: Browser, page: Page): Promise<void> {
     domain: 'forum.cfx.re',
     path: '/',
     expires: -1,
+    size: 1,
     httpOnly: true,
-    secure: true
+    secure: true,
+    session: false
   })
 
   await page.evaluate(() => document.write('Cookie' + document.cookie))
@@ -261,27 +278,27 @@ async function getCookies(browser: Browser): Promise<string> {
 }
 
 /**
- * Retrieves the zipPath or creates a zip based on the provided parameters.
+ * Retrieves the uploadPath or creates a zip based on the provided parameters.
  * @param assetName - The name of the asset.
- * @param zipPath - The path to the zip file.
+ * @param uploadPath - The path to the upload file.
  * @param makeZip - Flag indicating whether to create a zip file.
- * @returns {Promise<string>} Resolves with the path to the zip file.
- * @throws If neither zipPath nor makeZip is provided, or if the pre-zip command fails.
+ * @returns {Promise<string>} Resolves with the path to the upload file.
+ * @throws If neither uploadPath nor makeZip is provided, or if the pre-zip command fails.
  */
-async function getZipPath(
+async function getUploadPath(
   assetName: string,
-  zipPath: string,
+  uploadPath: string,
   makeZip: boolean
 ): Promise<string> {
-  core.debug('Zip path: ' + JSON.stringify(zipPath))
-  if (zipPath.length > 0) {
-    core.debug('Using provided zip path.')
-    return zipPath
+  core.debug('Upload path: ' + JSON.stringify(uploadPath))
+  if (uploadPath.length > 0) {
+    core.debug('Using provided upload path.')
+    return uploadPath
   }
 
-  if (!makeZip && zipPath.length == 0) {
+  if (!makeZip && uploadPath.length == 0) {
     throw new Error(
-      'Either zipPath or makeZip must be provided to upload a file.'
+      'Either uploadPath or makeZip must be provided to upload a file.'
     )
   }
 
@@ -297,28 +314,25 @@ async function getZipPath(
 
 /**
  * Starts the re-upload process by uploading the asset in chunks.
- * @param zipPath
+ * @param uploadPath
  * @param assetId
  * @param chunkSize
  * @param cookies
- * @param beta
- * @param version
- * @param changelog
- * @returns {Promise<[number, number]>} Resolves when the re-upload process is initiated successfully.
+ * @returns {Promise<string>} Resolves with the new version id.
  * @throws If the re-upload fails due to errors in the response.
  */
 async function startReupload(
-  zipPath: string,
+  uploadPath: string,
   assetId: string,
   chunkSize: number,
   cookies: string,
-  beta: boolean,
   version: string,
-  changelog: string
-): Promise<[number, number]> {
-  const stats = statSync(zipPath)
+  changelog: string,
+  releaseCandidate: boolean
+): Promise<string> {
+  const stats = statSync(uploadPath)
   const totalSize = stats.size
-  const originalFileName = basename(zipPath)
+  const originalFileName = basename(uploadPath)
   const chunkCount = Math.ceil(totalSize / chunkSize)
 
   core.info('Starting upload ...')
@@ -327,106 +341,156 @@ async function startReupload(
   core.debug(`Original file name: ${originalFileName}`)
   core.debug(`Chunk size: ${chunkSize}`)
   core.debug(`Chunk count: ${chunkCount}`)
-  core.debug(`Beta: ${beta}`)
-  core.debug(`Version: ${version}`)
-  core.debug(`Changelog: ${changelog}`)
 
-  const reUploadResponse = await axios.post<ReUploadResponse>(
-    getUrl('REUPLOAD', { id: assetId }),
+  const reUploadReponse = await axios.post<ReUploadResponse>(
+    getUrl('REUPLOAD', assetId),
     {
       chunk_count: chunkCount,
       chunk_size: chunkSize,
-      name: originalFileName,
+      name: basename(originalFileName, extname(originalFileName)),
       original_file_name: originalFileName,
       total_size: totalSize,
-
-      release_candidate: beta,
-      version: version,
-      changelog: changelog
+      release_candidate: releaseCandidate,
+      version,
+      changelog
     },
     {
       headers: {
+        ...getBrowserHeaders(),
+        'Content-Type': 'application/json',
         Cookie: cookies
       }
     }
   )
 
-  if (reUploadResponse.data.errors !== null) {
-    core.debug(JSON.stringify(reUploadResponse.data.errors))
+  if (reUploadReponse.data.errors !== null) {
+    core.debug(JSON.stringify(reUploadReponse.data.errors))
     throw new Error(
       'Failed to re-upload file. See debug logs for more information.'
     )
   }
 
-  return [reUploadResponse.data.asset_id, reUploadResponse.data.version_id]
+  const versionId = reUploadReponse.data.version_id
+  if (!versionId) {
+    core.debug(JSON.stringify(reUploadReponse.data))
+    throw new Error(
+      'Re-upload response missing version_id. See debug logs for more information.'
+    )
+  }
+
+  core.debug(`Version id: ${versionId}`)
+  return versionId.toString()
 }
 
 /**
- * Uploads a zip file in chunks to the specified asset.
- * @param zipPath
+ * Uploads a file in chunks to the specified asset.
+ * @param uploadPath
  * @param assetId
- * @param chunkSize.
+ * @param chunkSize
  * @param cookies
- * @param beta
- * @param version
- * @param changelog
- * @returns {Promise<number>} Resolves with the uploaded version ID when the upload is complete.
+ * @returns {Promise<void>} Resolves when the upload is complete.
  * @throws If the upload fails at any stage.
  */
-async function uploadZip(
-  zipPath: string,
+async function uploadFile(
+  uploadPath: string,
   assetId: string,
   chunkSize: number,
   cookies: string,
-  beta: boolean,
   version: string,
-  changelog: string
-): Promise<number> {
-  const [assetIdReupload, versionId] = await startReupload(
-    zipPath,
+  changelog: string,
+  releaseCandidate: boolean
+): Promise<string> {
+  const versionId = await startReupload(
+    uploadPath,
     assetId,
     chunkSize,
     cookies,
-    beta,
     version,
-    changelog
+    changelog,
+    releaseCandidate
   )
 
-  let chunkIndex = 0
+  try {
+    let chunkIndex = 0
 
-  const stats = statSync(zipPath)
-  const totalSize = stats.size
-  const chunkCount = Math.ceil(totalSize / chunkSize)
+    const stats = statSync(uploadPath)
+    const totalSize = stats.size
+    const chunkCount = Math.ceil(totalSize / chunkSize)
 
-  const stream = createReadStream(zipPath, { highWaterMark: chunkSize })
+    const stream = createReadStream(uploadPath, { highWaterMark: chunkSize })
 
-  for await (const chunk of stream) {
-    const form = new FormData()
-    form.append('chunk_id', chunkIndex)
-    form.append('chunk', chunk, {
-      filename: 'blob',
-      contentType: 'application/octet-stream'
-    })
+    for await (const chunk of stream) {
+      const form = new FormData()
+      form.append('chunk_id', chunkIndex)
+      form.append('chunk', chunk, {
+        filename: 'blob',
+        contentType: 'application/octet-stream'
+      })
 
-    await axios.post(
-      getUrl('UPLOAD_CHUNK', { id: assetIdReupload, version_id: versionId }),
-      form,
-      {
+      await axios.post(getUrl('UPLOAD_CHUNK', assetId, versionId), form, {
         headers: {
+          ...getBrowserHeaders(),
           ...form.getHeaders(),
           Cookie: cookies
-        }
-      }
-    )
+        },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity
+      })
 
-    core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`)
+      core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`)
 
-    chunkIndex++
+      chunkIndex++
+    }
+
+    await completeUpload(assetId, versionId, cookies)
+    return versionId
+  } catch (error) {
+    await cleanupUploadedVersion({ assetId, versionId, cookies })
+    throw error
+  }
+}
+
+/**
+ * Deletes an asset version from the portal.
+ * @param assetId
+ * @param versionId
+ * @param cookies
+ * @returns {Promise<void>} Resolves when the version is deleted.
+ */
+async function deleteVersion(
+  assetId: string,
+  versionId: string,
+  cookies: string
+): Promise<void> {
+  await axios.delete(getUrl('DELETE_VERSION', assetId, versionId), {
+    headers: {
+      ...getBrowserHeaders(),
+      Cookie: cookies
+    }
+  })
+
+  core.info(`Deleted version ${versionId}.`)
+}
+
+async function cleanupUploadedVersion(
+  uploaded: UploadedVersion | null
+): Promise<void> {
+  if (!uploaded) {
+    return
   }
 
-  await completeUpload(assetIdReupload, versionId, cookies)
-
-  return versionId
+  try {
+    await deleteVersion(
+      uploaded.assetId,
+      uploaded.versionId,
+      uploaded.cookies
+    )
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    core.warning(
+      `Failed to delete version ${uploaded.versionId} after job failure: ${message}`
+    )
+  }
 }
 
 /**
@@ -437,19 +501,191 @@ async function uploadZip(
  * @returns {Promise<void>} Resolves when the upload is complete.
  */
 async function completeUpload(
-  assetId: number,
-  versionId: number,
+  assetId: string,
+  versionId: string,
   cookies: string
 ): Promise<void> {
   await axios.post(
-    getUrl('COMPLETE_UPLOAD', { id: assetId, version_id: versionId }),
+    getUrl('COMPLETE_UPLOAD', assetId, versionId),
     {},
     {
       headers: {
+        ...getBrowserHeaders(),
         Cookie: cookies
       }
     }
   )
 
   core.info('Upload completed.')
+}
+
+/**
+ * Polls the assets endpoint to check if the asset is ready.
+ * The asset is considered ready if its state is 'active'.
+ * If assetName is provided, it will use it as a search parameter.
+ * Otherwise, it will scan through pages until it finds the asset.
+ *
+ * @param assetId The asset id to search for.
+ * @param cookies Cookies for authentication.
+ * @param timeout Time in milliseconds to wait for the asset to become ready.
+ * @param interval Polling interval in milliseconds.
+ * @param assetName (Optional) The asset name to use in the search.
+ * @throws If the asset is not ready within the timeout period.
+ */
+async function waitForAssetReady(
+  assetId: string,
+  cookies: string,
+  timeout = ASSET_READY_TIMEOUT_MS,
+  interval = 5000,
+  assetName?: string
+): Promise<void> {
+  const startTime = Date.now()
+
+  while (Date.now() - startTime < timeout) {
+    let foundAsset: Asset | null = null
+
+    if (assetName) {
+      const res = await axios.get<AssetResponse>(
+        `https://portal-api.cfx.re/v1/me/assets?page=1&search=${encodeURIComponent(
+          assetName
+        )}&sort=asset.id&direction=desc`,
+        { headers: { Cookie: cookies } }
+      )
+      foundAsset =
+        res.data.items.find(
+          (item: Asset) =>
+            String(item.id) === String(assetId) || item.name === assetName
+        ) || null
+    } else {
+      let page = 1
+      while (!foundAsset) {
+        const res = await axios.get<AssetResponse>(
+          `https://portal-api.cfx.re/v1/me/assets?page=${page}&search=&sort=asset.id&direction=desc`,
+          { headers: { Cookie: cookies } }
+        )
+        const items = res.data.items
+        if (!items || items.length === 0) break
+        foundAsset =
+          items.find((item: Asset) => String(item.id) === String(assetId)) ||
+          null
+        if (!foundAsset) {
+          page++
+        }
+      }
+    }
+
+    if (foundAsset) {
+      core.debug(`Asset state: ${foundAsset.state}`)
+      if (foundAsset.state === 'active') {
+        core.info('Asset is ready for download.')
+        return
+      } else if (foundAsset.state === 'invalid') {
+        const assetWithErrors = foundAsset as any
+        if (
+          assetWithErrors.errors &&
+          assetWithErrors.errors.general &&
+          assetWithErrors.errors.general.length > 0
+        ) {
+          const errorsArray = assetWithErrors.errors.general
+          const errorMsg = errorsArray.join(', ')
+          const errorLabel = errorsArray.length === 1 ? 'Error' : 'Errors'
+          throw new Error(`Asset upload failed. ${errorLabel}: ${errorMsg}`)
+        } else {
+          core.info(
+            'Asset state is "invalid", but no errors were found. Waiting...'
+          )
+        }
+      } else if (
+        foundAsset.state === 'submitted' ||
+        foundAsset.state === 'created'
+      ) {
+        core.info(
+          'Asset has successfully been submitted. Waiting for asset to be active...'
+        )
+      } else {
+        throw new Error(
+          `Asset state is '${foundAsset.state}'. Asset is not ready for download.`
+        )
+      }
+    } else {
+      core.info('Asset not found in response. Waiting...')
+    }
+    await new Promise(resolve => setTimeout(resolve, interval))
+  }
+  throw new Error(
+    'Asset was not ready for download within the specified timeout.'
+  )
+}
+
+/**
+ * Downloads the asset file from the portal.
+ * @param assetId
+ * @param cookies
+ * @param downloadPath The file path where the asset will be saved.
+ * @returns {Promise<void>} Resolves when the download is complete.
+ */
+async function downloadAsset(
+  assetId: string,
+  cookies: string,
+  downloadPath: string
+): Promise<void> {
+  // First, get the real URL from the portal.
+  const portalAssetData = `https://portal-api.cfx.re/v1/assets/${assetId}`
+  core.info(
+    `Fetching asset data for version ID and pack ID from ${portalAssetData} ...`
+  )
+
+  const initialResponse = await axios.get<Asset>(portalAssetData, {
+    headers: {
+      Cookie: cookies
+    },
+    responseType: 'json'
+  })
+
+  const assetVersions: AssetVersion[] = initialResponse.data.versions
+  core.info('Identifying active asset version ...')
+  let activeVersion
+
+  for (const version of assetVersions) {
+    if (version.state === 'active') {
+      activeVersion = version
+      break
+    }
+  }
+
+  if (!activeVersion) {
+    throw new Error('No active asset version found')
+  }
+
+  core.info('Grabbing asset version pack ID ...')
+  const packId = activeVersion.packs[0].id
+
+  const portalDownloadUrl = `https://portal-api.cfx.re/v1/assets/${assetId}/versions/${activeVersion.id}/packs/${packId}/download`
+  core.info(`Grabbing real CDN download URL from ${portalDownloadUrl} ...`)
+
+  const cdnDownloadUrl = await axios.get(portalDownloadUrl, {
+    headers: {
+      Cookie: cookies
+    },
+    responseType: 'json'
+  })
+
+  const response = await axios.get(cdnDownloadUrl.data.url, {
+    headers: {
+      Cookie: cookies
+    },
+    responseType: 'stream'
+  })
+
+  // Cast response.data to a Readable stream to satisfy the linter.
+  const readableStream = response.data as Readable
+  const writer = createWriteStream(downloadPath)
+  readableStream.pipe(writer)
+
+  await new Promise<void>((resolve, reject) => {
+    writer.on('finish', resolve)
+    writer.on('error', reject)
+  })
+
+  core.info(`Downloaded asset saved to ${downloadPath}`)
 }

@@ -2,17 +2,15 @@
  * Unit tests for the action's entrypoint, src/index.ts
  */
 
-import { jest, describe, it, expect } from '@jest/globals'
+import * as main from '../src/main'
 
-const runMock = jest.fn()
-
-jest.unstable_mockModule('../src/main.js', () => ({
-  run: runMock
-}))
+// Mock the action's entrypoint
+const runMock = jest.spyOn(main, 'run').mockImplementation()
 
 describe('index', () => {
-  it('calls run when imported', async () => {
-    await import('../src/index.js')
+  it('calls run when imported', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../src/index')
 
     expect(runMock).toHaveBeenCalled()
   })
