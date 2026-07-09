@@ -340,7 +340,10 @@ export function getShortSha(): string {
   return sha.length > 7 ? sha.slice(0, 7) : sha
 }
 
-export function buildUploadVersion(rawVersion: string, shortSha?: string): string {
+export function buildUploadVersion(
+  rawVersion: string,
+  shortSha?: string
+): string {
   const sha = shortSha ?? getShortSha()
 
   if (!sha) {
