@@ -62,8 +62,7 @@ inputs:
     required: false
   zipManifestPath:
     description:
-      'Path to fxmanifest.lua inside the upload zip. Defaults to
-      fxmanifest.lua'
+      'Path to fxmanifest.lua inside the upload zip. Defaults to fxmanifest.lua'
     required: false
     default: fxmanifest.lua
   version:

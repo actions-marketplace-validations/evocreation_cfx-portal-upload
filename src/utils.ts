@@ -310,10 +310,7 @@ export function syncUploadVersion(
 
   const manifestFullPath = path.join(getWorkspace(), versionManifestPath)
   const content = fs.readFileSync(manifestFullPath, 'utf8')
-  fs.writeFileSync(
-    manifestFullPath,
-    setManifestVersion(content, uploadVersion)
-  )
+  fs.writeFileSync(manifestFullPath, setManifestVersion(content, uploadVersion))
 
   return uploadVersion
 }

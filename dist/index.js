@@ -296497,12 +296497,10 @@ async function waitForAssetReady(assetId, cookies, timeout = ASSET_READY_TIMEOUT
             }
             else if (foundAsset.state === 'invalid') {
                 const assetWithErrors = foundAsset;
-                if (assetWithErrors.errors &&
-                    assetWithErrors.errors.general &&
-                    assetWithErrors.errors.general.length > 0) {
-                    const errorsArray = assetWithErrors.errors.general;
-                    const errorMsg = errorsArray.join(', ');
-                    const errorLabel = errorsArray.length === 1 ? 'Error' : 'Errors';
+                const errors = assetWithErrors.errors?.general;
+                if (errors && errors.length > 0) {
+                    const errorMsg = errors.join(', ');
+                    const errorLabel = errors.length === 1 ? 'Error' : 'Errors';
                     throw new Error(`Asset upload failed. ${errorLabel}: ${errorMsg}`);
                 }
                 else {

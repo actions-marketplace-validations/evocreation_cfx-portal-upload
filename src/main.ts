@@ -45,6 +45,16 @@ interface AssetResponse {
   items: Asset[]
 }
 
+interface AssetWithErrors extends Asset {
+  errors?: {
+    general?: string[]
+  }
+}
+
+interface PortalDownloadResponse {
+  url: string
+}
+
 const ASSET_READY_TIMEOUT_MS = 30 * 60 * 1000
 
 interface UploadedVersion {
@@ -121,7 +131,8 @@ export async function run(): Promise<void> {
       uploadPath = await getUploadPath(assetName, uploadPath, makeZip)
 
       const versionManifestPath = core.getInput('versionManifestPath')
-      const zipManifestPath = core.getInput('zipManifestPath') || 'fxmanifest.lua'
+      const zipManifestPath =
+        core.getInput('zipManifestPath') || 'fxmanifest.lua'
       const explicitVersion = core.getInput('version')
       const changelog = resolveChangelog(core.getInput('changelog'))
       const releaseCandidate =
@@ -480,11 +491,7 @@ async function cleanupUploadedVersion(
   }
 
   try {
-    await deleteVersion(
-      uploaded.assetId,
-      uploaded.versionId,
-      uploaded.cookies
-    )
+    await deleteVersion(uploaded.assetId, uploaded.versionId, uploaded.cookies)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     core.warning(
@@ -580,15 +587,12 @@ async function waitForAssetReady(
         core.info('Asset is ready for download.')
         return
       } else if (foundAsset.state === 'invalid') {
-        const assetWithErrors = foundAsset as any
-        if (
-          assetWithErrors.errors &&
-          assetWithErrors.errors.general &&
-          assetWithErrors.errors.general.length > 0
-        ) {
-          const errorsArray = assetWithErrors.errors.general
-          const errorMsg = errorsArray.join(', ')
-          const errorLabel = errorsArray.length === 1 ? 'Error' : 'Errors'
+        const assetWithErrors = foundAsset as AssetWithErrors
+        const errors = assetWithErrors.errors?.general
+
+        if (errors && errors.length > 0) {
+          const errorMsg = errors.join(', ')
+          const errorLabel = errors.length === 1 ? 'Error' : 'Errors'
           throw new Error(`Asset upload failed. ${errorLabel}: ${errorMsg}`)
         } else {
           core.info(
@@ -644,7 +648,7 @@ async function downloadAsset(
 
   const assetVersions: AssetVersion[] = initialResponse.data.versions
   core.info('Identifying active asset version ...')
-  let activeVersion
+  let activeVersion: AssetVersion | undefined
 
   for (const version of assetVersions) {
     if (version.state === 'active') {
@@ -663,12 +667,15 @@ async function downloadAsset(
   const portalDownloadUrl = `https://portal-api.cfx.re/v1/assets/${assetId}/versions/${activeVersion.id}/packs/${packId}/download`
   core.info(`Grabbing real CDN download URL from ${portalDownloadUrl} ...`)
 
-  const cdnDownloadUrl = await axios.get(portalDownloadUrl, {
-    headers: {
-      Cookie: cookies
-    },
-    responseType: 'json'
-  })
+  const cdnDownloadUrl = await axios.get<PortalDownloadResponse>(
+    portalDownloadUrl,
+    {
+      headers: {
+        Cookie: cookies
+      },
+      responseType: 'json'
+    }
+  )
 
   const response = await axios.get(cdnDownloadUrl.data.url, {
     headers: {
