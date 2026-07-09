@@ -330,6 +330,42 @@ export async function isBetaAsset(zipPath?: string): Promise<boolean> {
  * @returns {string} The version string.
  * @throws If fxmanifest.lua is not found or does not have a version tag.
  */
+export function getShortSha(): string {
+  const sha = process.env.GITHUB_SHA?.trim()
+
+  if (!sha) {
+    return ''
+  }
+
+  return sha.length > 7 ? sha.slice(0, 7) : sha
+}
+
+export function buildUploadVersion(rawVersion: string, shortSha?: string): string {
+  const sha = shortSha ?? getShortSha()
+
+  if (!sha) {
+    return rawVersion
+  }
+
+  let baseVersion = rawVersion
+
+  if (baseVersion.includes('__BUILD_VERSION__')) {
+    baseVersion = baseVersion.replace(/__BUILD_VERSION__/g, sha)
+  }
+
+  if (baseVersion.includes('{commit}')) {
+    baseVersion = baseVersion.replace(/\{commit\}/g, sha)
+  }
+
+  baseVersion = baseVersion.replace(/-[0-9a-f]{7,40}$/i, '')
+
+  if (baseVersion.includes(sha)) {
+    return baseVersion
+  }
+
+  return `${baseVersion}-${sha}`
+}
+
 export async function getFxManifestVersion(zipPath?: string): Promise<string> {
   const content = await getCachedFileContent('fxmanifest.lua', zipPath, true)
   const versionRegex = /^version\s+['"](.*)['"]/m
@@ -340,7 +376,7 @@ export async function getFxManifestVersion(zipPath?: string): Promise<string> {
     throw new Error("fxmanifest.lua does not have a `version '...'` tag.")
   }
 
-  return match[1]
+  return buildUploadVersion(match[1])
 }
 
 type CommitEvent = {

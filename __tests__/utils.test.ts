@@ -356,6 +356,25 @@ describe('utils', () => {
       )
     })
 
+    it('should append the short commit hash from GITHUB_SHA when available', async () => {
+      const workspace = createWorkspace()
+      const previousSha = process.env.GITHUB_SHA
+      process.env.GITHUB_SHA = 'fc36df5abc1234'
+
+      fs.writeFileSync(
+        path.join(workspace, 'fxmanifest.lua'),
+        "version '1.2.3'"
+      )
+
+      await expect(getFxManifestVersion()).resolves.toBe('1.2.3-fc36df5')
+
+      if (previousSha === undefined) {
+        delete process.env.GITHUB_SHA
+      } else {
+        process.env.GITHUB_SHA = previousSha
+      }
+    })
+
     it('should read from zip if zipPath is provided', async () => {
       const zipPath = await createZip({ 'fxmanifest.lua': "version '2.0.0'" })
 
