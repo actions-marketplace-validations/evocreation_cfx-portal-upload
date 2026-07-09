@@ -1,14 +1,7 @@
 /**
  * The entrypoint for the action.
  */
-import * as core from '@actions/core'
-import { run } from './main'
+import { run } from './main.js'
 
-void (async () => {
-  try {
-    await run()
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    core.setFailed(message)
-  }
-})()
+// eslint-disable-next-line @typescript-eslint/no-floating-promises
+run()

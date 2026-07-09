@@ -1,16 +1,131 @@
 import { Browser, getInstalledBrowsers, install } from '@puppeteer/browsers'
 import { PUPPETEER_REVISIONS } from 'puppeteer-core/internal/revisions.js'
-import { SearchResponse, Urls } from './types'
-import { homedir, tmpdir } from 'os'
+import { AssetDetail, SearchResponse, Urls } from './types.js'
+import { homedir } from 'os'
 import { join } from 'path'
-import { execSync } from 'child_process'
-import { mkdtempSync } from 'fs'
 
+import { execSync } from 'child_process'
 import * as core from '@actions/core'
 import axios from 'axios'
 import fs from 'fs'
 import path from 'path'
+import { tmpdir } from 'os'
 import yazl from 'yazl'
+import yauzl from 'yauzl'
+import { Entry } from 'yauzl'
+
+const fileCache: Record<string, string> = {}
+
+/**
+ * Clears the file cache. Used for testing.
+ */
+export function clearFileCache(): void {
+  for (const key in fileCache) {
+    delete fileCache[key]
+  }
+}
+
+async function readFileFromZip(
+  zipPath: string,
+  filePath: string,
+  allowOneLevelDeeper = false
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    core.debug(`Opening zip ${zipPath}..., looking for file ${filePath}`)
+
+    yauzl.open(zipPath, { lazyEntries: true }, (err, zipfile) => {
+      if (err) return reject(err)
+
+      const normalizedTarget = filePath.replace(/\\/g, '/')
+
+      zipfile.readEntry()
+
+      zipfile.on('entry', (entry: Entry) => {
+        core.debug(`Entry: ${entry.fileName}`)
+
+        const matchesDirectly = entry.fileName === normalizedTarget
+
+        const matchesOneLevelDeeper =
+          allowOneLevelDeeper &&
+          entry.fileName.endsWith(`/${normalizedTarget}`) &&
+          entry.fileName.split('/').length ===
+            normalizedTarget.split('/').length + 1
+
+        if (!matchesDirectly && !matchesOneLevelDeeper) {
+          zipfile.readEntry()
+          return
+        }
+
+        core.debug(`Reading file ${entry.fileName} from zip...`)
+
+        zipfile.openReadStream(entry, (err, stream) => {
+          if (err) return reject(err)
+
+          let content = ''
+
+          stream.on('data', chunk => {
+            content += chunk
+          })
+
+          stream.on('end', () => {
+            resolve(content)
+          })
+        })
+      })
+
+      zipfile.on('end', () => {
+        reject(new Error(`File ${filePath} not found in zip`))
+      })
+    })
+  })
+}
+
+export async function getCachedFileContent(
+  filePath: string,
+  zipPath?: string,
+  allowOneLevelDeeper = false
+): Promise<string> {
+  if (fileCache[filePath]) {
+    return fileCache[filePath]
+  }
+
+  let content: string
+
+  if (zipPath && fs.existsSync(zipPath)) {
+    content = await readFileFromZip(zipPath, filePath, allowOneLevelDeeper)
+  } else {
+    const workspacePath = getEnv('GITHUB_WORKSPACE')
+
+    let fullPath = path.join(workspacePath, filePath)
+
+    if (!fs.existsSync(fullPath) && allowOneLevelDeeper) {
+      const parentDir = path.dirname(fullPath)
+      const fileName = path.basename(fullPath)
+
+      const subdirs = fs
+        .readdirSync(parentDir, { withFileTypes: true })
+        .filter(dirent => dirent.isDirectory())
+
+      for (const dir of subdirs) {
+        const candidate = path.join(parentDir, dir.name, fileName)
+
+        if (fs.existsSync(candidate)) {
+          fullPath = candidate
+          break
+        }
+      }
+    }
+
+    if (!fs.existsSync(fullPath)) {
+      throw new Error(`File ${filePath} not found`)
+    }
+
+    content = fs.readFileSync(fullPath, 'utf8')
+  }
+
+  fileCache[filePath] = content
+  return content
+}
 
 /**
  * Get the cache directory for Puppeteer.
@@ -22,7 +137,7 @@ function getCacheDirectory(): string {
 
 /**
  * Prepare the Puppeteer environment by installing the necessary browser.
- * @returns {Promise<void>} Resolves when the environment is prepared.
+ * @returns {Promise<string | undefined>} The installed Chrome executable path.
  */
 export async function preparePuppeteer(): Promise<string | undefined> {
   if (process.env.RUNNER_TEMP === undefined) {
@@ -64,7 +179,6 @@ export async function resolveAssetId(
     `https://portal-api.cfx.re/v1/me/assets?search=${name}&sort=asset.name&direction=asc`,
     {
       headers: {
-        ...getBrowserHeaders(),
         Cookie: cookies
       }
     }
@@ -93,31 +207,17 @@ export async function resolveAssetId(
 
 export function getUrl(
   type: keyof typeof Urls,
-  id?: string,
-  versionId?: string
+  params?: Record<string, string | number>
 ): string {
-  let url: string = Urls.API + Urls[type]
-  if (id) url = url.replace('{id}', id)
-  if (versionId) url = url.replace('{versionId}', versionId)
-  return url
-}
+  let url = Urls.API + Urls[type]
 
-export function getBrowserHeaders(): Record<string, string> {
-  return {
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
-    Accept: 'application/json, text/plain, */*',
-    'Accept-Language': 'en-US,en;q=0.9',
-    Origin: 'https://portal.cfx.re',
-    Referer: 'https://portal.cfx.re/',
-    'sec-ch-ua':
-      '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
-    'sec-ch-ua-mobile': '?0',
-    'sec-ch-ua-platform': '"Windows"',
-    'Sec-Fetch-Dest': 'empty',
-    'Sec-Fetch-Mode': 'cors',
-    'Sec-Fetch-Site': 'same-site'
+  if (params) {
+    for (const [key, value] of Object.entries(params)) {
+      url = url.replace(`{${key}}`, String(value))
+    }
   }
+
+  return url
 }
 
 type TreeNode = string | Record<string, TreeNode[]> | null
@@ -147,6 +247,113 @@ export function getEnv(name: string): string {
   }
 
   return process.env[name]
+}
+
+export function getShortSha(): string {
+  const sha = process.env.GITHUB_SHA
+  if (sha && sha.length >= 7) {
+    return sha.slice(0, 7)
+  }
+
+  return Date.now().toString(36)
+}
+
+export function resolveBaseVersion(raw: string, shortSha: string): string {
+  let base = raw
+
+  if (base.includes('__BUILD_VERSION__')) {
+    base = base.replace(/__BUILD_VERSION__/g, shortSha)
+  }
+
+  if (base.includes('{commit}')) {
+    base = base.replace(/\{commit\}/g, shortSha)
+  }
+
+  return base.replace(/-[0-9a-f]{7,40}$/i, '')
+}
+
+export function buildUploadVersion(
+  rawVersion: string,
+  shortSha: string
+): string {
+  const base = resolveBaseVersion(rawVersion, shortSha)
+
+  if (base.includes(shortSha)) {
+    return base
+  }
+
+  return `${base}-${shortSha}`
+}
+
+export function readManifestVersion(manifestPath: string): string {
+  const fullPath = path.isAbsolute(manifestPath)
+    ? manifestPath
+    : path.join(getEnv('GITHUB_WORKSPACE'), manifestPath)
+  const content = fs.readFileSync(fullPath, 'utf8')
+  const version = content.match(/^version\s+['"]([^'"]+)['"]/m)?.[1]
+
+  if (!version) {
+    throw new Error(`No version field in ${manifestPath}`)
+  }
+
+  return version
+}
+
+export function setManifestVersion(content: string, version: string): string {
+  return content.replace(
+    /^(\s*version\s+)(['"])([^'"]+)(['"])/m,
+    `$1$2${version}$4`
+  )
+}
+
+export function patchZipManifest(
+  zipPath: string,
+  zipManifestPath: string,
+  version: string
+): void {
+  const tempDir = fs.mkdtempSync(path.join(tmpdir(), 'cfx-upload-'))
+  const absoluteZipPath = path.resolve(zipPath)
+
+  try {
+    execSync(`unzip -o "${absoluteZipPath}" -d "${tempDir}"`, {
+      stdio: 'pipe'
+    })
+
+    const manifestPath = path.join(tempDir, zipManifestPath)
+    const content = fs.readFileSync(manifestPath, 'utf8')
+    fs.writeFileSync(manifestPath, setManifestVersion(content, version))
+    execSync(`cd "${tempDir}" && zip -qr "${absoluteZipPath}" .`, {
+      stdio: 'pipe'
+    })
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+}
+
+export function syncUploadVersion(
+  uploadPath: string,
+  versionManifestPath: string,
+  zipManifestPath: string
+): string {
+  const shortSha = getShortSha()
+  const rawVersion = readManifestVersion(versionManifestPath)
+  const uploadVersion = buildUploadVersion(rawVersion, shortSha)
+
+  core.info(`Upload version: ${uploadVersion}`)
+
+  if (uploadPath.endsWith('.zip')) {
+    patchZipManifest(path.resolve(uploadPath), zipManifestPath, uploadVersion)
+    return uploadVersion
+  }
+
+  const manifestFullPath = path.join(
+    getEnv('GITHUB_WORKSPACE'),
+    versionManifestPath
+  )
+  const content = fs.readFileSync(manifestFullPath, 'utf8')
+  fs.writeFileSync(manifestFullPath, setManifestVersion(content, uploadVersion))
+
+  return uploadVersion
 }
 
 export async function zipAsset(assetName: string): Promise<string> {
@@ -184,7 +391,7 @@ export async function zipAsset(assetName: string): Promise<string> {
     zipfile.outputStream
       .pipe(outputStream)
       .on('close', () => {
-        console.log(`Asset zipped to ${outputZipPath}`)
+        core.info(`Asset zipped to ${outputZipPath}`)
         resolve(path.resolve(outputZipPath))
       })
       .on('error', reject)
@@ -192,7 +399,7 @@ export async function zipAsset(assetName: string): Promise<string> {
 }
 
 export function deleteIfExists(_path: string): void {
-  _path = path.join(getWorkspace(), _path)
+  _path = path.join(getEnv('GITHUB_WORKSPACE'), _path)
 
   try {
     if (fs.existsSync(_path)) {
@@ -212,117 +419,90 @@ export function deleteIfExists(_path: string): void {
   }
 }
 
-function getWorkspace(): string {
-  return process.env.GITHUB_WORKSPACE ?? process.cwd()
-}
-
-export function getShortSha(): string {
-  const sha = process.env.GITHUB_SHA
-  if (sha && sha.length >= 7) {
-    return sha.slice(0, 7)
-  }
-
-  return Date.now().toString(36)
-}
-
-export function parseManifestVersion(content: string): string | null {
-  const match = content.match(/^\s*version\s+['"]([^'"]+)['"]/m)
-  return match?.[1] ?? null
-}
-
-export function setManifestVersion(content: string, version: string): string {
-  return content.replace(
-    /^(\s*version\s+)(['"])([^'"]+)(['"])/m,
-    `$1$2${version}$4`
-  )
-}
-
-export function resolveBaseVersion(raw: string, shortSha: string): string {
-  let base = raw
-
-  if (base.includes('__BUILD_VERSION__')) {
-    base = base.replace(/__BUILD_VERSION__/g, shortSha)
-  }
-
-  if (base.includes('{commit}')) {
-    base = base.replace(/\{commit\}/g, shortSha)
-  }
-
-  return base.replace(/-[0-9a-f]{7,40}$/i, '')
-}
-
-export function buildUploadVersion(
-  rawVersion: string,
-  shortSha: string
-): string {
-  const base = resolveBaseVersion(rawVersion, shortSha)
-
-  if (base.includes(shortSha)) {
-    return base
-  }
-
-  return `${base}-${shortSha}`
-}
-
-export function readManifestVersion(manifestPath: string): string {
-  const fullPath = path.isAbsolute(manifestPath)
-    ? manifestPath
-    : path.join(getWorkspace(), manifestPath)
-  const content = fs.readFileSync(fullPath, 'utf8')
-  const version = parseManifestVersion(content)
-
-  if (!version) {
-    throw new Error(`No version field in ${manifestPath}`)
-  }
-
-  return version
-}
-
-export function patchZipManifest(
-  zipPath: string,
-  zipManifestPath: string,
-  version: string
-): void {
-  const tempDir = mkdtempSync(join(tmpdir(), 'cfx-upload-'))
-  const absoluteZipPath = path.resolve(zipPath)
-
+/**
+ * Checks if fxmanifest.lua has a beta tag.
+ * @returns {boolean} True if the beta tag is found.
+ */
+export async function isBetaAsset(zipPath?: string): Promise<boolean> {
   try {
-    execSync(`unzip -o "${absoluteZipPath}" -d "${tempDir}"`, {
-      stdio: 'pipe'
-    })
+    const content = await getCachedFileContent('fxmanifest.lua', zipPath, true)
+    const betaRegex = /^beta\s+['"].*['"]/m
 
-    const manifestPath = path.join(tempDir, zipManifestPath)
-    const content = fs.readFileSync(manifestPath, 'utf8')
-    fs.writeFileSync(manifestPath, setManifestVersion(content, version))
-    execSync(`cd "${tempDir}" && zip -qr "${absoluteZipPath}" .`, {
-      stdio: 'pipe'
-    })
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    return betaRegex.test(content)
+  } catch {
+    return false
   }
 }
 
-export function syncUploadVersion(
-  uploadPath: string,
-  versionManifestPath: string,
-  zipManifestPath: string
-): string {
-  const shortSha = getShortSha()
-  const rawVersion = readManifestVersion(versionManifestPath)
-  const uploadVersion = buildUploadVersion(rawVersion, shortSha)
+/**
+ * Extracts the version from fxmanifest.lua.
+ * @returns {string} The version string.
+ * @throws If fxmanifest.lua is not found or does not have a version tag.
+ */
+export async function getFxManifestVersion(zipPath?: string): Promise<string> {
+  const content = await getCachedFileContent('fxmanifest.lua', zipPath, true)
+  const versionRegex = /^version\s+['"](.*)['"]/m
 
-  core.info(`Upload version: ${uploadVersion}`)
+  const match = content.match(versionRegex)
 
-  if (uploadPath.endsWith('.zip')) {
-    patchZipManifest(path.resolve(uploadPath), zipManifestPath, uploadVersion)
-    return uploadVersion
+  if (!match || !match[1]) {
+    throw new Error("fxmanifest.lua does not have a `version '...'` tag.")
   }
 
-  const manifestFullPath = path.join(getWorkspace(), versionManifestPath)
-  const content = fs.readFileSync(manifestFullPath, 'utf8')
-  fs.writeFileSync(manifestFullPath, setManifestVersion(content, uploadVersion))
+  return match[1]
+}
 
-  return uploadVersion
+type CommitEvent = {
+  head_commit?: { message?: string }
+}
+
+/**
+ * Gets the commit message that triggered the action.
+ * @returns {string} The commit message.
+ */
+export function getCommitMessage(): string {
+  try {
+    const eventPath = process.env.GITHUB_EVENT_PATH
+    if (eventPath && fs.existsSync(eventPath)) {
+      const eventData = JSON.parse(
+        fs.readFileSync(eventPath, 'utf8')
+      ) as CommitEvent
+
+      if (eventData.head_commit && eventData.head_commit.message) {
+        return eventData.head_commit.message
+      }
+    }
+  } catch (error) {
+    const _error = error instanceof Error ? error.message : String(error)
+
+    core.debug(`Failed to get commit message from event payload: ${_error}`)
+  }
+
+  return 'No changelog provided'
+}
+
+/**
+ * Gets the changelog based on inputs or commit message.
+ * @returns {string} The changelog string.
+ */
+export async function getChangelog(zipPath?: string): Promise<string> {
+  const changelog = core.getInput('changelog')
+  if (changelog) {
+    return changelog
+  }
+
+  const changelogFile = core.getInput('changelogFile')
+  if (changelogFile) {
+    try {
+      return await getCachedFileContent(changelogFile, zipPath)
+    } catch {
+      core.warning(
+        `Changelog file not found at ${changelogFile}. Falling back to GitHub SHA.`
+      )
+    }
+  }
+
+  return resolveChangelog('')
 }
 
 export function resolveChangelog(input: string): string {
@@ -332,4 +512,51 @@ export function resolveChangelog(input: string): string {
 
   const sha = getShortSha()
   return sha ? `Build ${sha}` : 'Automated upload'
+}
+
+/**
+ * Fetches all versions for a given asset.
+ * @param assetId The ID of the asset.
+ * @param cookies The authentication cookies.
+ * @returns {Promise<AssetVersion[]>} A list of asset versions.
+ */
+export async function getAssetVersions(
+  assetId: string,
+  cookies: string
+): Promise<AssetDetail['versions']> {
+  core.debug(`Fetching versions for asset ${assetId}...`)
+
+  const response = await axios.get<AssetDetail>(
+    getUrl('ASSET_DETAIL', { id: assetId }),
+    {
+      headers: {
+        Cookie: cookies
+      }
+    }
+  )
+
+  return response.data.versions
+}
+
+/**
+ * Placeholder for deleting an asset version.
+ * @param assetId The ID of the asset.
+ * @param versionId The ID of the version to delete.
+ * @param cookies The authentication cookies.
+ */
+export async function deleteAssetVersion(
+  assetId: string,
+  versionId: number,
+  cookies: string
+): Promise<void> {
+  core.info(`Deleting version ${versionId} of asset ${assetId}...`)
+
+  await axios.delete(
+    getUrl('DELETE_VERSION', { id: assetId, version_id: versionId }),
+    {
+      headers: {
+        Cookie: cookies
+      }
+    }
+  )
 }
