@@ -296062,17 +296062,58 @@ function bufferIncludes(buffer, content) {
 /***/ }),
 
 /***/ 79407:
-/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
 "use strict";
 
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 /**
  * The entrypoint for the action.
  */
+const core = __importStar(__nccwpck_require__(37484));
 const main_1 = __nccwpck_require__(41730);
-// eslint-disable-next-line @typescript-eslint/no-floating-promises
-(0, main_1.run)();
+void (async () => {
+    try {
+        await (0, main_1.run)();
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        core.setFailed(message);
+    }
+})();
 
 
 /***/ }),
@@ -296660,6 +296701,7 @@ exports.patchZipManifest = patchZipManifest;
 exports.syncUploadVersion = syncUploadVersion;
 exports.resolveChangelog = resolveChangelog;
 const browsers_1 = __nccwpck_require__(73403);
+const revisions_js_1 = __nccwpck_require__(97201);
 const types_1 = __nccwpck_require__(38522);
 const os_1 = __nccwpck_require__(70857);
 const path_1 = __nccwpck_require__(16928);
@@ -296687,17 +296729,22 @@ async function preparePuppeteer() {
         return;
     }
     const cacheDirectory = getCacheDirectory();
+    const buildId = revisions_js_1.PUPPETEER_REVISIONS.chrome;
     const installed = await (0, browsers_1.getInstalledBrowsers)({
         cacheDir: cacheDirectory
     });
-    if (!installed.some(browser => browser.browser === browsers_1.Browser.CHROME)) {
-        core.info('Installing Chrome ...');
-        await (0, browsers_1.install)({
-            cacheDir: cacheDirectory,
-            browser: browsers_1.Browser.CHROME,
-            buildId: '131.0.6778.108'
-        });
+    const installedChrome = installed.find(browser => browser.browser === browsers_1.Browser.CHROME && browser.buildId === buildId);
+    if (installedChrome) {
+        core.info(`Using Chrome ${buildId} from cache ...`);
+        return installedChrome.executablePath;
     }
+    core.info(`Installing Chrome ${buildId} ...`);
+    const browser = await (0, browsers_1.install)({
+        cacheDir: cacheDirectory,
+        browser: browsers_1.Browser.CHROME,
+        buildId
+    });
+    return browser.executablePath;
 }
 async function resolveAssetId(name, cookies) {
     core.debug(`Searching asset id for ${name}...`);
