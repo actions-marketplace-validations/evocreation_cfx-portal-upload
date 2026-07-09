@@ -1,6 +1,6 @@
-name: 'Upload Escrow Asset'
+name: 'Upload Escrow'
 description: 'Uploads an escrow asset to the cfx portal'
-author: 'Lukas Leisten'
+author: 'EVO & Lukas Leisten'
 
 branding:
   icon: 'upload-cloud'
